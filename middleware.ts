@@ -16,6 +16,21 @@ export async function middleware(req: NextRequest) {
   const wsId = await verifySession(req.cookies.get(SESSION_COOKIE)?.value);
   if (wsId) return NextResponse.next();
 
+  /* Chave de API: só as automações, e só pra DEIXAR CHEGAR na rota.
+   *
+   * Quem confere a chave de verdade é `lib/apikey.ts`, em tempo constante e
+   * no runtime Node — aqui é edge e não tem node:crypto. Sem chave válida a
+   * rota devolve 401 do mesmo jeito; o que o middleware faz é não cortar o
+   * pedido antes dela. PATCH e DELETE continuam exigindo sessão, porque
+   * aquele handler confere a chave por dentro e só aceita mexer em postIds
+   * de automação desligada. */
+  if (
+    (pathname === "/api/automations" || pathname === "/api/media") &&
+    req.headers.get("authorization")?.startsWith("Bearer ")
+  ) {
+    return NextResponse.next();
+  }
+
   // API → 401 JSON; páginas → redireciona pro login
   if (pathname.startsWith("/api/")) {
     return NextResponse.json({ error: "não autenticado" }, { status: 401 });

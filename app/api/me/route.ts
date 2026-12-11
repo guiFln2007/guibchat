@@ -8,5 +8,7 @@ export async function GET() {
   if (!ws) return NextResponse.json({ error: "não autenticado" }, { status: 401 });
   // conta só está "conectada" se tiver Instagram real (não placeholder PENDENTE)
   const connected = !!ws.token && ws.token !== "PENDENTE" && !ws.igUserId.startsWith("PENDENTE");
-  return NextResponse.json({ ...toPublic(ws), connected });
+  // conectado mas com token morto = precisa refazer o OAuth (senha trocada, etc.)
+  const needsReconnect = !connected || ws.tokenStatus === "invalido";
+  return NextResponse.json({ ...toPublic(ws), connected, needsReconnect });
 }

@@ -25,7 +25,15 @@ export interface Workspace {
   login: WorkspaceLogin;
   /** dono (Gabriel) — reservado pra futuros poderes de admin */
   owner?: boolean;
+  /** saúde do token: 'ok' ou 'invalido' (precisa reconectar o Instagram) */
+  tokenStatus: TokenStatus;
+  /** última mensagem de erro da Meta, quando o token caiu */
+  tokenError?: string;
+  /** quando a saúde do token foi verificada pela última vez (ISO) */
+  tokenCheckedAt?: string;
 }
+
+export type TokenStatus = "ok" | "invalido";
 
 /** Versão segura pra mandar ao cliente — sem token nem hash de senha. */
 export interface PublicWorkspace {
@@ -34,6 +42,9 @@ export interface PublicWorkspace {
   handle: string;
   igUserId: string;
   owner: boolean;
+  tokenStatus: TokenStatus;
+  tokenError?: string;
+  tokenCheckedAt?: string;
 }
 
 function rowToWorkspace(r: Record<string, unknown>): Workspace {
@@ -49,6 +60,9 @@ function rowToWorkspace(r: Record<string, unknown>): Workspace {
       hash: r.login_hash as string,
     },
     owner: !!r.owner,
+    tokenStatus: r.token_status === "invalido" ? "invalido" : "ok",
+    tokenError: (r.token_error as string) ?? undefined,
+    tokenCheckedAt: (r.token_checked_at as string) ?? undefined,
   };
 }
 
@@ -94,7 +108,50 @@ export async function authenticate(username: string, password: string): Promise<
 }
 
 export function toPublic(w: Workspace): PublicWorkspace {
-  return { id: w.id, name: w.name, handle: w.handle, igUserId: w.igUserId, owner: !!w.owner };
+  return {
+    id: w.id,
+    name: w.name,
+    handle: w.handle,
+    igUserId: w.igUserId,
+    owner: !!w.owner,
+    tokenStatus: w.tokenStatus,
+    tokenError: w.tokenError,
+    tokenCheckedAt: w.tokenCheckedAt,
+  };
+}
+
+/**
+ * Grava a saúde do token. Devolve `changed: true` só quando o status realmente
+ * mudou — é isso que evita alertar a mesma queda toda vez que uma chamada falha.
+ */
+export async function setTokenStatus(
+  id: string,
+  status: TokenStatus,
+  error?: string,
+): Promise<{ changed: boolean }> {
+  const { data, error: dbErr } = await supabase
+    .from("workspaces")
+    .update({
+      token_status: status,
+      token_error: status === "invalido" ? (error ?? "token inválido").slice(0, 500) : null,
+      token_checked_at: new Date().toISOString(),
+    })
+    .eq("id", id)
+    .neq("token_status", status)
+    .select("id");
+  if (dbErr) throw dbErr;
+  const changed = (data?.length ?? 0) > 0;
+  if (!changed) {
+    // status igual: só carimba a data da checagem (e atualiza o texto do erro)
+    await supabase
+      .from("workspaces")
+      .update({
+        token_error: status === "invalido" ? (error ?? "token inválido").slice(0, 500) : null,
+        token_checked_at: new Date().toISOString(),
+      })
+      .eq("id", id);
+  }
+  return { changed };
 }
 
 /** Atualiza só o token de uma conta (usado pela renovação automática). */
@@ -126,6 +183,9 @@ export async function connectInstagram(
   const row: Record<string, unknown> = {
     ig_user_id: data.igUserId,
     token: data.token,
+    token_status: "ok",
+    token_error: null,
+    token_checked_at: new Date().toISOString(),
   };
   if (data.handle) row.handle = data.handle;
   const { data: updated, error } = await supabase
