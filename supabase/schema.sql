@@ -17,8 +17,15 @@ create table if not exists workspaces (
   login_username text not null,
   login_salt     text not null,
   login_hash     text not null,
-  owner          boolean not null default false
+  owner          boolean not null default false,
+  token_status   text not null default 'ok',   -- 'ok' | 'invalido'
+  token_error    text,                          -- última mensagem de erro da Meta
+  token_checked_at timestamptz                  -- quando o token foi checado por último
 );
+-- Migração pra quem já tinha a tabela criada antes da saúde do token existir:
+alter table workspaces add column if not exists token_status text not null default 'ok';
+alter table workspaces add column if not exists token_error text;
+alter table workspaces add column if not exists token_checked_at timestamptz;
 create index if not exists workspaces_ig_user_id_idx on workspaces (ig_user_id);
 create index if not exists workspaces_login_username_idx on workspaces (lower(login_username));
 
