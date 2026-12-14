@@ -10,7 +10,8 @@ import {
   upsertContact,
   addInboxMessage,
 } from "./store";
-import { IgClient, igClient } from "./instagram";
+import { IgClient, igClient, isPrivateReplyBlocked } from "./instagram";
+import { noteIgError } from "./tokenhealth";
 import type { Workspace } from "./workspaces";
 
 /** Contexto da conta que está processando o evento. */
@@ -19,6 +20,8 @@ export interface Ctx {
   igUserId: string;
   name: string;
   ig: IgClient;
+  /** conta dona do evento — usada pra marcar o token como caído quando a Meta recusa */
+  ws: Workspace;
 }
 
 /** Monta o contexto de execução a partir de um workspace. */
@@ -28,6 +31,7 @@ export function ctxFor(ws: Workspace): Ctx {
     igUserId: ws.igUserId,
     name: ws.name,
     ig: igClient({ token: ws.token, igUserId: ws.igUserId }),
+    ws,
   };
 }
 
@@ -44,6 +48,14 @@ function matchKeyword(a: Automation, text: string): string | null {
     if (a.trigger.matchType === "exact" ? t === k : t.includes(k)) return kw;
   }
   return null;
+}
+
+/** Quando a automação nasceu. O id `a_<timestamp>` desempata quando o
+ *  `createdAt` falta ou é igual. */
+function nasceuEm(a: Automation): number {
+  const porId = Number(/^a_(\d{10,})/.exec(a.id ?? "")?.[1] ?? 0);
+  const t = Date.parse(a.createdAt ?? "");
+  return Number.isFinite(t) && t > 0 ? t : porId;
 }
 
 function pickRandom<T>(arr: T[]): T | undefined {
@@ -103,6 +115,18 @@ export interface PostbackEvent {
   fromId: string;
 }
 
+/**
+ * Resposta pública para quem a Meta não deixa receber a DM (ver isPrivateReplyBlocked).
+ * Dizer "olha teu direct" nesse caso é mentira: a pessoa comenta, vê a resposta e não
+ * recebe nada. O único caminho que a plataforma permite é ela escrever primeiro — isso
+ * abre a janela de 24h, e aí a automação de DM com a mesma palavra entrega.
+ */
+const respostasDmBloqueada = (kw: string) => [
+  `Teu direct tá fechado pra quem não te segue e não consegui te mandar. Me escreve "${kw}" lá no direct que eu te envio na hora!`,
+  `Não consegui te chamar no direct, é a config de mensagens da tua conta. Me manda "${kw}" no direct que eu te mando tudo!`,
+  `Teu direct ainda não aceita mensagem minha. Me escreve "${kw}" lá e eu te envio na hora!`,
+];
+
 /** Comentário novo → resposta pública (rotativa) + 1º passo da sequência via private reply */
 export async function handleComment(ctx: Ctx, ev: CommentEvent) {
   if (ev.fromId === ctx.igUserId) return;
@@ -123,13 +147,27 @@ export async function handleComment(ctx: Ctx, ev: CommentEvent) {
     (a) => a.active && a.trigger.type === "comment",
   );
 
-  // Automações com postIds específicos têm prioridade sobre as gerais (postIds = null).
-  // Se a mesma keyword existe em uma automação específica pro post E numa geral,
-  // a específica ganha e a geral não dispara.
+  /* Quem responde quando mais de uma automação ativa casa a mesma palavra.
+   * Só UMA responde (o laço abaixo para na primeira), nesta ordem:
+   *
+   *   1º  a presa a ESTE post; se houver mais de uma, a mais nova delas
+   *   2º  entre as globais, a mais nova
+   *   3º  as mais antigas só se as mais novas não casarem
+   *
+   * O "mais nova ganha" é a regra dele: ao criar uma DÓLAR nova e ligar, ela
+   * passa a responder em tudo e a antiga vira reserva -- sem precisar
+   * desligar nada na mão. */
   automations.sort((a, b) => {
-    const aSpecific = a.trigger.postIds ? 0 : 1;
-    const bSpecific = b.trigger.postIds ? 0 : 1;
-    return aSpecific - bSpecific;
+    const presa = (x: Automation) =>
+      Array.isArray(x.trigger.postIds) &&
+      x.trigger.postIds.length > 0 &&
+      (!ev.mediaId || x.trigger.postIds.includes(ev.mediaId))
+        ? 0
+        : 1;
+    const pa = presa(a);
+    const pb = presa(b);
+    if (pa !== pb) return pa - pb;
+    return nasceuEm(b) - nasceuEm(a);
   });
 
   for (const a of automations) {
@@ -142,18 +180,34 @@ export async function handleComment(ctx: Ctx, ev: CommentEvent) {
     const actions: string[] = [];
     let ok = true;
     let error: string | undefined;
+    let dmBloqueada = false;
 
     try {
       // 1º passo da sequência via private reply (pula follow-gate se já segue)
       const { step: first, gateSkipped } = await resolveNextStep(ctx, a, ev.fromId, -1);
       if (gateSkipped) actions.push("já segue → follow-gate pulado ⏭️");
       if (first) {
-        await ctx.ig.privateReplyToComment(
-          ev.commentId,
-          first.s.text,
-          first.s.buttons,
-          `auto:${a.id}:${first.i}`,
-        );
+        try {
+          await ctx.ig.privateReplyToComment(
+            ev.commentId,
+            first.s.text,
+            first.s.buttons,
+            `auto:${a.id}:${first.i}`,
+          );
+        } catch (e) {
+          if (!isPrivateReplyBlocked(e)) throw e;
+          // Conversa nova recusada pela config da pessoa. Última chance: a janela de
+          // 24h, que existe se ela já escreveu pra conta antes.
+          dmBloqueada = true;
+          try {
+            await ctx.ig.sendDm(ev.fromId, first.s.text, first.s.buttons, `auto:${a.id}:${first.i}`);
+            dmBloqueada = false;
+            actions.push("conversa nova recusada → entregue pela janela de 24h");
+          } catch {
+            actions.push("direct bloqueado pela config de mensagens da pessoa 🚫");
+            throw e; // o erro que importa é a recusa da private reply
+          }
+        }
         actions.push(`dm_passo_${first.i + 1} (${first.s.kind})`);
         await bumpStats(ctx.wsId, a.id, "dmsSent");
         await addInboxMessage(ctx.wsId, {
@@ -167,16 +221,29 @@ export async function handleComment(ctx: Ctx, ev: CommentEvent) {
         });
       }
 
-      // resposta pública rotativa
-      const reply = pickRandom(a.publicReplies);
+    } catch (e) {
+      ok = false;
+      error = e instanceof Error ? e.message : String(e);
+      await noteIgError(ctx.ws, e);
+    }
+
+    // A resposta pública vai mesmo que a DM tenha falhado: ela é o que diz pra pessoa
+    // olhar o direct, e é por ela que quem não recebeu volta a comentar. Antes as duas
+    // estavam no mesmo try e uma falha de DM levava as duas embora.
+    try {
+      const reply = pickRandom(
+        dmBloqueada ? respostasDmBloqueada(kw) : a.publicReplies,
+      );
       if (reply) {
         await ctx.ig.replyToComment(ev.commentId, reply);
         actions.push("comentario_respondido");
         await bumpStats(ctx.wsId, a.id, "commentsReplied");
       }
     } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      error = error ? `${error} | resposta pública: ${msg}` : `resposta pública: ${msg}`;
       ok = false;
-      error = e instanceof Error ? e.message : String(e);
+      await noteIgError(ctx.ws, e);
     }
 
     await bumpStats(ctx.wsId, a.id, "triggered");
@@ -243,6 +310,7 @@ export async function handleDm(ctx: Ctx, ev: DmEvent) {
     } catch (e) {
       ok = false;
       error = e instanceof Error ? e.message : String(e);
+      await noteIgError(ctx.ws, e);
     }
 
     await bumpStats(ctx.wsId, a.id, "triggered");
@@ -299,6 +367,7 @@ export async function handlePostback(ctx: Ctx, ev: PostbackEvent) {
       } catch (e) {
         ok = false;
         error = e instanceof Error ? e.message : String(e);
+        await noteIgError(ctx.ws, e);
       }
       await addLog(ctx.wsId, newLog({
         automationId: a.id,

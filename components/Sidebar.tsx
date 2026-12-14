@@ -18,6 +18,7 @@ interface Me {
   name: string;
   handle: string;
   connected: boolean;
+  needsReconnect: boolean;
 }
 
 export default function Sidebar() {
@@ -29,7 +30,16 @@ export default function Sidebar() {
     if (path === "/login") return;
     fetch("/api/me")
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setMe({ name: d.name, handle: d.handle, connected: d.connected }))
+      .then(
+        (d) =>
+          d &&
+          setMe({
+            name: d.name,
+            handle: d.handle,
+            connected: d.connected,
+            needsReconnect: !!d.needsReconnect,
+          }),
+      )
       .catch(() => {});
   }, [path]);
 
@@ -57,8 +67,10 @@ export default function Sidebar() {
           <div className="min-w-0">
             <p className="text-sm font-semibold leading-tight truncate">{me?.name ?? "…"}</p>
             <p className="text-[10px] text-zinc-400">
-              {me?.connected ? (
+              {me?.connected && !me.needsReconnect ? (
                 <>@{me.handle} · <span className="text-emerald-400">●</span> conectado</>
+              ) : me?.connected ? (
+                <>@{me.handle} · <span className="text-red-400">●</span> desconectado</>
               ) : (
                 <><span className="text-amber-400">●</span> sem Instagram</>
               )}
